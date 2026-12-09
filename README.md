@@ -12,8 +12,8 @@ A field-tested runbook for taking an NVIDIA DGX Spark (GB10) from unboxing to a 
 4. **Verify the kernel, driver, and a clean boot.** Confirm the prebuilt `580.178.04` driver, zero Xid errors, and the `power_wrap` blacklist, and trial newer kernels on one node first.
 5. **Remove bundled desktop apps safely.** Purge apps, then immediately mark the remaining packages manual so `autoremove` cannot remove the desktop stack.
 6. **Remote access, SSH hardening, and optional NAS.** Set up Tailscale, test key login, switch to keys-only, and avoid the Tailscale SSH memlock trap for RDMA.
-7. **Headless mode, EC power-latch fix, and OS tuning.** Boot to `multi-user.target`, prevent the 14 W EC power latch with `chrony` and no hardware clock, and tune Docker, NCCL, and MPI.
-8. **Multi-node ConnectX-7 fabric.** Cable only when every unit is off, then build a switchless 4-node QSFP ring or a switched RoCEv2 fabric with PFC and ECN.
+7. **Headless mode, EC power-latch fix, and OS tuning.** Boot to `multi-user.target`, prevent the 14 W EC power latch with `chrony` and no hardware clock, trim unused host daemons and unattended upgrades, set `vm.watermark_boost_factor=0` against UMA fragmentation, tune the CPU governor, GPU clocks, and container limits, and set up Docker, NCCL, and MPI.
+8. **Multi-node ConnectX-7 fabric.** Cable only when every unit is off, then build a switchless 4-node QSFP ring or a switched RoCEv2 fabric with PFC and ECN, and tune NCCL channels and buffers to remove the switched mid-size dip.
 9. **Fleet parity and troubleshooting.** Compare nodes with one command, and look up common symptoms and their fixes.
 
 ## Preview locally

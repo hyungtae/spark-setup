@@ -77,13 +77,15 @@
             <thead><tr><th scope="col">Area</th><th scope="col">Target</th><th scope="col">Notes</th></tr></thead>
             <tbody>
               <tr><th scope="row">Image</th><td><code>DGX OS 7.2.3</code> / <code>OTA 7.6.0</code></td><td>Ubuntu 24.04.5 LTS, <code>aarch64</code>, board P4242</td></tr>
-              <tr><th scope="row">Kernel</th><td><code>7.0.0-1025-nvidia</code>, <code>GRUB_DEFAULT=0</code></td><td><code>initcall_blacklist=tegra234_cbb_init,power_wrap_init</code> plus <code>initcall_blacklist=efi_rtc_driver_init modprobe.blacklist=acpi_tad</code></td></tr>
+              <tr><th scope="row">Kernel</th><td><code>7.0.0-1025-nvidia</code>, <code>GRUB_DEFAULT=0</code>, <code>kho=off</code>, stock 4 KiB base pages</td><td><code>initcall_blacklist=tegra234_cbb_init,power_wrap_init</code> plus <code>initcall_blacklist=efi_rtc_driver_init modprobe.blacklist=acpi_tad</code>; <code>kho=off</code> is required for RDMA memory registration and direct-RDMA transports; <code>getconf PAGE_SIZE</code> prints <code>4096</code> (<code>-nvidia-64k</code> only for 1M-context shapes with the <code>memory-saver</code> DKMS module)</td></tr>
               <tr><th scope="row">GPU driver</th><td><code>580.178.04</code> (<code>nvidia-driver-580-open</code>)</td><td>Prebuilt modules, no DKMS; <code>nvidia-persistenced</code> enabled; avoid <code>590.x</code></td></tr>
               <tr><th scope="row">NCCL / MPI</th><td><code>libnccl2</code> / <code>libnccl-dev</code> <code>2.32.6-1+cuda13.5</code></td><td><code>openmpi-bin</code> / <code>libopenmpi-dev</code> <code>4.1.6</code>, <code>cmake</code></td></tr>
               <tr><th scope="row">Firmware</th><td>Acer GN100 LVFS: EC <code>0x03000508</code>, SoC <code>0x02009b0b</code>, USB-C PD <code>0x00000516</code></td><td>ConnectX-7 FW <code>28.50.1002</code></td></tr>
               <tr><th scope="row">Network</th><td><code>enP7s7</code> 10 GbE</td><td>Static DHCP reservation on the router</td></tr>
               <tr><th scope="row">sshd</th><td>Keys only</td><td>Password and keyboard-interactive login disabled</td></tr>
               <tr><th scope="row">Runlevel</th><td><code>multi-user.target</code></td><td>+4.5–4.8% steady-state headroom versus the desktop</td></tr>
+              <tr><th scope="row">VM / fragmentation</th><td><code>vm.watermark_boost_factor = 0</code></td><td>Keep <code>vm.extfrag_threshold = 500</code>, <code>vm.swappiness = 60</code>, and <code>transparent_hugepage</code> at <code>[madvise]</code>; avoid aggressive <code>min_free_kbytes</code> / <code>watermark_scale_factor</code> reserves</td></tr>
+              <tr><th scope="row">Background services</th><td>Unused desktop and peripheral daemons and unattended upgrades disabled</td><td>CPU governor <code>performance</code> on every core</td></tr>
               <tr><th scope="row">Timezone</th><td><code>Etc/UTC</code></td><td>Same on every node so logs line up</td></tr>
               <tr><th scope="row">Time sync</th><td><code>chrony</code> with <code>rtcsync</code> disabled</td><td>Kernel status reports <code>STA_UNSYNC=True</code></td></tr>
               <tr><th scope="row">Linger</th><td><code>Linger=yes</code></td><td>User services start at boot without a login</td></tr>
@@ -242,7 +244,7 @@ ls /mnt/nas</code></pre><button class="copy-cmd" type="button" aria-label="Copy 
       </section>
       <section class="chapter" id="s07" aria-labelledby="s07-title">
         <div class="section-heading"><span class="section-number" aria-hidden="true">07</span><div class="heading-copy"><h2 id="s07-title">Headless mode, EC power-latch fix, and OS tuning</h2><button class="copy-anchor" data-anchor="s07" type="button" aria-label="Copy link to section 07" hidden>Copy link</button></div></div>
-        <p class="chapter-intro">Turn the unit into a compute node: no desktop session, user services that start at boot, a time setup that avoids the GB10 power latch, and container and collective-communication defaults.</p>
+        <p class="chapter-intro">Turn the unit into a compute node: no desktop session or idle daemons, user services that start at boot, a time setup that avoids the GB10 power latch, memory and CPU settings suited to unified memory, and container and collective-communication defaults.</p>
         <h3 class="sub-heading">Boot to the console</h3>
         <p>Booting to <code>multi-user.target</code> gave 4.5–4.8% more steady-state throughput than the desktop.</p>
         <div class="cmd-block"><pre><code>sudo systemctl set-default multi-user.target &amp;&amp; sudo reboot</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
@@ -277,6 +279,34 @@ echo 'options nvidia NVreg_RestrictProfilingToAdminUsers=0' | sudo tee /etc/modp
 sudo update-initramfs -u
 echo 'ACTION=="add|change", KERNEL=="nvme[0-9]*n[0-9]*", ENV{DEVTYPE}=="disk", ATTR{queue/read_ahead_kb}="8192"' | sudo tee /etc/udev/rules.d/60-nvme-read-ahead.rules
 sudo udevadm control --reload &amp;&amp; sudo udevadm trigger --subsystem-match=block</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <h3 class="sub-heading">Anti-fragmentation and VM sysctls</h3>
+        <p>GB10 shares one pool of memory between the CPU and GPU, so the host’s memory management decides how fast the GPU can stream. DGX OS ships <code>vm.watermark_boost_factor = 15000</code>. Under memory pressure, each fragmentation event makes <code>kswapd</code> boost the zone watermarks by a pageblock, up to 150% of the high watermark, and reclaim down to the boosted level. On a node that keeps large model files in page cache, that churns the cache and leaves the free lists more fragmented, not less. Turn the boost off and keep the other defaults:</p>
+        <div class="cmd-block"><pre><code>echo 'vm.watermark_boost_factor = 0' | sudo tee /etc/sysctl.d/99-spark-frag.conf
+sudo sysctl --system
+sysctl vm.watermark_boost_factor vm.extfrag_threshold vm.swappiness
+cat /sys/kernel/mm/transparent_hugepage/enabled</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Expect <code>vm.watermark_boost_factor = 0</code>, <code>vm.extfrag_threshold = 500</code>, <code>vm.swappiness = 60</code>, and <code>[madvise]</code> selected for transparent huge pages.</p>
+        <div class="callout callout-warn" role="note">
+          <p class="callout-title"><strong>Don’t add large free-memory reserves.</strong></p>
+          <p>Some recipes pair the boost change with <code>vm.min_free_kbytes = 1048576</code> and <code>vm.watermark_scale_factor = 200</code>. In multi-stream benchmarks those reserves cut throughput by 20–22% at 5–6 concurrent streams (<code>c5</code>–<code>c6</code>). Leave both at their defaults. See the <a href="#ref-gh-sysctl-reserves">sysctl reserve report</a>.</p>
+        </div>
+        <p>Turning off the boost keeps reclaim calm, but it can’t undo a slower kind of fragmentation. The NVIDIA GPU driver allocates memory as <code>MIGRATE_UNMOVABLE</code> kernel pages and takes the smallest free blocks first. After repeated large model loads, unmovable blocks below 2 MiB (buddy orders 0–8 with 4 KiB pages) pile up, and orders 5–8 alone grew to about 655 MiB. With GPU memory scattered across them, streaming read bandwidth fell from about 261 GB/s to 244–253 GB/s (−3% to −7%), and decode slowed by about 3%.</p>
+        <p>Idle time doesn’t clear these blocks, user-space <code>mmap</code> hints such as <code>MADV_NOHUGEPAGE</code> don’t help, and compaction can’t move unmovable pages: after <code>sync; echo 3 &gt; /proc/sys/vm/drop_caches; echo 1 &gt; /proc/sys/vm/compact_memory</code>, read bandwidth moved only from 234.3 to 235.1 GB/s. Inspect the free lists to see how far a node has drifted:</p>
+        <div class="cmd-block"><pre><code>cat /proc/buddyinfo
+awk -v ps="$(getconf PAGE_SIZE)" '{ m = 0; for (k = 5; k &lt;= 8; k++) m += $(5 + k) * ps * 2 ^ k; printf "%-8s orders 5..8: %6.0f MiB\n", $4, m / 1048576 }' /proc/buddyinfo</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Only a clean reboot resets it: afterward, orders 5–8 dropped back to about 79 MiB and read bandwidth returned to about 261 GB/s. An inference engine can also sidestep the problem at load time, either with a contiguous CUDA memory pool or with a 128 MiB <code>cudaMalloc</code> sponge allocated before the weights so it soaks up the small blocks. See the <a href="#ref-x-headless-memory">headless memory article</a>.</p>
+        <p><strong>Kernel page size and <code>kho=off</code>.</strong> Stay on the stock 4 KiB base pages. The <code>-nvidia-64k</code> kernel flavor breaks some containers and wheels built for 4 KiB pages, and it’s only needed, together with the <code>memory-saver</code> DKMS module, for 1M-context shapes. Also confirm that the kernel command line includes <code>kho=off</code>, which RDMA memory registration and direct-RDMA transports need; if it’s missing, add it with a GRUB drop-in like the one in the EC fix above.</p>
+        <div class="cmd-block"><pre><code>getconf PAGE_SIZE
+grep -o 'kho=[^ ]*' /proc/cmdline</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Expect <code>4096</code> and <code>kho=off</code>.</p>
+        <h3 class="sub-heading">Disable unused daemons and unattended upgrades</h3>
+        <p>A compute node doesn’t need Bluetooth, modems, printing, mDNS, snaps, color management, or the DGX dashboard. Turning them off reclaims about 1–2 GiB of RAM and stops background page-cache churn. It also stops <code>dgx-dashboard-admin</code>, whose hourly <code>apt</code>, <code>fwupdmgr</code>, and <code>mstflint</code> runs raised 1 MiB RDMA latency by 41.7%. Turning off unattended upgrades keeps a node from changing packages in the middle of a run and drifting away from the rest of the fleet.</p>
+        <div class="cmd-block"><pre><code>sudo systemctl disable --now \
+  bluetooth ModemManager cups cups-browsed avahi-daemon fwupd \
+  snapd snapd.socket snapd.seeded dgx-dashboard dgx-dashboard-admin colord
+sudo systemctl disable --now apt-daily-upgrade.timer unattended-upgrades.service
+sudo systemctl mask --runtime apt-news.service esm-cache.service packagekit.service ua-timer.timer fwupd-refresh.timer</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Start <code>fwupd</code> by hand whenever you mean to check firmware, as in <a href="#s03">§03</a>, and upgrade cluster packages on every node together. Runtime masks clear at the next reboot, so drop <code>--runtime</code> if you want them to stay. If you still use snaps, leave the three <code>snapd</code> units out of the first command; with them stopped, <code>snap list</code> can’t reach the daemon.</p>
         <h3 class="sub-heading">Docker</h3>
         <p>Make the NVIDIA runtime the default and remove the locked-memory limit for containers:</p>
         <div class="cmd-block"><pre><code>sudo usermod -aG docker &lt;user&gt;
@@ -297,6 +327,25 @@ sudo nvidia-ctk runtime configure --runtime=docker --set-as-default</code></pre>
         <div class="cmd-block"><pre><code>sudo systemctl restart docker
 docker info --format '{{.DefaultRuntime}}'</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
         <p>Log out and back in for the group change to apply. RDMA containers still need <code>--device=/dev/infiniband --cap-add=IPC_LOCK</code>.</p>
+        <h3 class="sub-heading">CPU governor, container limits, clocks, and NVMe notes</h3>
+        <p>GB10 pairs 10 Arm Cortex-X925 performance cores with 10 Cortex-A725 efficiency cores. Check that every core uses the <code>performance</code> governor, and list each CPU’s maximum clock to see which numbers are the fast cores:</p>
+        <div class="cmd-block"><pre><code>cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
+cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor | sort | uniq -c
+lscpu -e=CPU,MAXMHZ</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Pin inference containers to the fast cores, CPUs 5–9 and 15–19 on the tested units. Set the memory limit and the memory-plus-swap limit to the same value, so running out of memory kills the container instead of pushing the host into NVMe swap thrash that wedges SSH. Start from <code>115g</code> and lower it to leave the headroom your host needs. Capping glibc malloc arenas and sending large allocations straight to <code>mmap</code> curbs host heap fragmentation:</p>
+        <div class="cmd-block"><pre><code>docker run --rm -it \
+  --cpuset-cpus=5-9,15-19 \
+  --memory 115g --memory-swap 115g \
+  -e MALLOC_ARENA_MAX=2 \
+  -e MALLOC_MMAP_THRESHOLD_=1048576 \
+  &lt;image&gt; &lt;command&gt;</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Set <code>PYTORCH_CUDA_ALLOC_CONF</code> per engine. On vLLM paths that run NCCL during decode, <code>expandable_segments:True</code> avoids a 19–37% decode slowdown, unless the engine already uses a contiguous CUDA pool patch. On SGLang, the same setting produced NaNs on prefills longer than 64 tokens, so leave it unset there.</p>
+        <p><strong>GPU clocks and power.</strong> <code>sudo nvidia-smi -lgc &lt;min&gt;,&lt;max&gt;</code> locks the graphics clock range. The lock doesn’t persist across reboots, and the GPU snaps to discrete clock steps rather than the exact values you ask for. Decode throughput is nearly flat above about 1700 MHz: at 1700 MHz, energy per token improved by about 25% for about 3% less decode throughput and 14% less prefill throughput. If a node hard powers off under sustained GPU load above about 90 W, cap the clocks and reapply the cap at every boot, as the <a href="#ref-gh-hard-poweroff">hard power-off fix</a> does:</p>
+        <div class="cmd-block"><pre><code>sudo nvidia-smi -lgc 300,2200
+nvidia-smi --query-gpu=clocks.gr,power.draw --format=csv</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Run <code>sudo nvidia-smi -rgc</code> to remove the lock. See the <a href="#ref-forum-379389">clock sweep</a> and the <a href="#ref-forum-378315">hard power-off report</a>.</p>
+        <div class="callout" role="note"><p><code>nvidia-smi</code> power readings cover only about 12–27% of what the unit draws at the wall. Use a wall power meter for energy-per-token sweeps.</p></div>
+        <p><strong>NVMe latency.</strong> Turning off NVMe autonomous power-state transitions (APST) with <code>nvme_core.default_ps_max_latency_us=0</code> on the kernel command line cut SSD random-read latency from about 0.42–0.73 ms to 0.17–0.24 ms, which helps engines that offload tables to disk. Turning off NVMe interrupt coalescing showed no measurable serving gain, so it isn’t worth changing.</p>
         <h3 class="sub-heading">NCCL and MPI</h3>
         <p>Pin NCCL to the tested build, and don’t fall back to <code>2.28.9</code>. Build <code>nccl-tests</code> for the fabric checks in <a href="#s08">§08</a>.</p>
         <div class="cmd-block"><pre><code>sudo apt install libnccl2=2.32.6-1+cuda13.5 libnccl-dev=2.32.6-1+cuda13.5 openmpi-bin libopenmpi-dev cmake
@@ -416,6 +465,30 @@ ethtool -a enp1s0f0np0
 mlnx_qos -i enp1s0f0np0
 grep . /sys/class/infiniband/rocep1s0f0/ports/1/hw_counters/{np_cnp_sent,rp_cnp_handled,np_ecn_marked_roce_packets}</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
         <p>Run the same <code>all_reduce_perf</code> command as the ring, adding <code>-x NCCL_IB_TC=106</code> so NCCL’s queue pairs use the RoCE class. Expect about 24.08–24.15 GB/s bus bandwidth at 2 GiB, with zero drops on the switch.</p>
+        <h3 class="sub-heading">Switched NCCL tuning for mid-size messages</h3>
+        <p>With NCCL defaults, the switched fabric shows a bus-bandwidth dip between 256 KiB and 4 MiB, and NCCL’s proxy pins about 8.1 GiB of shared memory. Using the two QSFP 1 halves with RoCEv2 GID index 3, turning off cuMem allocations, and limiting the channel count and buffer size removes the dip and brings the pinned shared memory under 2 GiB:</p>
+        <div class="cmd-block"><pre><code>mpirun -np 4 -H spark-0,spark-1,spark-2,spark-3 \
+  --mca btl_tcp_if_include enP7s7 --mca oob_tcp_if_include enP7s7 \
+  -x NCCL_IB_HCA=rocep1s0f1,roceP2p1s0f1 \
+  -x NCCL_IB_GID_INDEX=3 \
+  -x NCCL_IB_TC=106 \
+  -x NCCL_CUMEM_ENABLE=0 \
+  -x NCCL_MAX_NCHANNELS=8 \
+  -x NCCL_BUFFSIZE=1048576 \
+  -x NCCL_SOCKET_IFNAME=enP7s7 \
+  ~/nccl-tests/build/all_reduce_perf -b 8 -e 2G -f 2 -g 1 &lt; /dev/null</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <div class="table-wrap" role="region" aria-labelledby="nccl-tune-caption" tabindex="0">
+          <table>
+            <caption id="nccl-tune-caption">Switched <code>all_reduce_perf</code> time, NCCL defaults versus tuned</caption>
+            <thead><tr><th scope="col">Message size</th><th scope="col">Defaults</th><th scope="col">Tuned</th><th scope="col">Change</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">512 KiB</th><td>338.7 µs</td><td>109.3 µs</td><td>3.1× faster</td></tr>
+              <tr><th scope="row">1 MiB</th><td>843.8 µs (1.86 GB/s bus)</td><td>198.3 µs (7.93 GB/s bus)</td><td>4.25× faster</td></tr>
+              <tr><th scope="row">2 MiB</th><td>1,077.4 µs</td><td>348.5 µs</td><td>3.1× faster</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Large messages keep their full rate: 2 GiB peaked at 24.14 GB/s bus bandwidth, with zero drops on the switch and zero InfiniBand error counters on the hosts.</p>
       </section>
       <section class="chapter" id="s09" aria-labelledby="s09-title">
         <div class="section-heading"><span class="section-number" aria-hidden="true">09</span><div class="heading-copy"><h2 id="s09-title">Fleet parity and troubleshooting quick reference</h2><button class="copy-anchor" data-anchor="s09" type="button" aria-label="Copy link to section 09" hidden>Copy link</button></div></div>
@@ -423,7 +496,11 @@ grep . /sys/class/infiniband/rocep1s0f0/ports/1/hw_counters/{np_cnp_sent,rp_cnp_
         <div class="cmd-block"><pre><code>for h in spark-0 spark-1 spark-2 spark-3; do
   ssh "$h" 'uname -r
     dpkg-query -W nvidia-driver-580-open nvidia-spark-initcall-bl libnccl2 openmpi-bin docker-ce chrony
-    grep -o "initcall_blacklist=[^ ]*\|modprobe.blacklist=[^ ]*" /proc/cmdline
+    grep -o "initcall_blacklist=[^ ]*\|modprobe.blacklist=[^ ]*\|kho=[^ ]*" /proc/cmdline
+    getconf PAGE_SIZE
+    sysctl vm.watermark_boost_factor
+    cat /sys/kernel/mm/transparent_hugepage/enabled /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
+    awk "\$4 == \"Normal\" { print \"buddyinfo order 13 free blocks:\", \$18 }" /proc/buddyinfo
     apt-mark showhold
     timedatectl show -p Timezone -p NTP
     loginctl show-user "$USER" -p Linger
@@ -441,7 +518,10 @@ for h in spark-1 spark-2 spark-3; do diff -u parity-spark-0.txt "parity-$h.txt";
               <tr><th scope="row">Free memory shrinks after CUDA processes exit</th><td>UMA memory leak in driver <code>590.x</code></td><td>Stay on <code>580.178.04</code> (<code>nvidia-driver-580-open</code>)</td></tr>
               <tr><th scope="row"><code>nvidia-smi</code> shows “Memory-Usage: Not Supported”</th><td>Expected: GB10 has unified memory, not a dedicated framebuffer</td><td>Read <code>MemTotal</code> and <code>MemAvailable</code> from <code>/proc/meminfo</code></td></tr>
               <tr><th scope="row"><code>MemAvailable</code> stays low after a model unloads</th><td>Page cache still holds the model files</td><td>Reset with <code>sync; echo 3 | sudo tee /proc/sys/vm/drop_caches</code> before benchmarking</td></tr>
-              <tr><th scope="row">Bus bandwidth dips for 128 KiB–2 MiB messages</th><td>Known mid-size NCCL dip on this fabric, not a link fault</td><td>Judge the fabric by large-message bandwidth and drop counters</td></tr>
+              <tr><th scope="row">Bus bandwidth dips for 128 KiB–2 MiB messages</th><td>NCCL default channel count and buffer size on this fabric, not a link fault</td><td>On the switched fabric, apply the tuned NCCL settings in <a href="#s08">§08</a> (<code>NCCL_CUMEM_ENABLE=0</code>, <code>NCCL_MAX_NCHANNELS=8</code>, <code>NCCL_BUFFSIZE=1048576</code>, <code>NCCL_IB_GID_INDEX=3</code>); otherwise judge the fabric by large-message bandwidth and drop counters</td></tr>
+              <tr><th scope="row">GPU read bandwidth fades 3–7% (decode about 3% slower) after repeated model loads</th><td><code>MIGRATE_UNMOVABLE</code> buddy fragmentation below 2 MiB (orders 5–8); <code>compact_memory</code> doesn’t clear it</td><td>Reboot the node cleanly, or use an engine-side contiguous CUDA pool or 128 MiB <code>cudaMalloc</code> sponge (<a href="#s07">§07</a>)</td></tr>
+              <tr><th scope="row">1 MiB RDMA latency spikes by about 40% every hour</th><td><code>dgx-dashboard-admin</code> running <code>apt</code>, <code>fwupdmgr</code>, and <code>mstflint</code></td><td>Disable <code>dgx-dashboard</code> and <code>dgx-dashboard-admin</code> (<a href="#s07">§07</a>)</td></tr>
+              <tr><th scope="row">Hard power-off under sustained GPU load above 90 W</th><td>Platform power transient</td><td>Cap GPU clocks with <code>sudo nvidia-smi -lgc 300,2200</code> (<a href="#s07">§07</a>)</td></tr>
               <tr><th scope="row"><code>Xid 13</code> followed by <code>Xid 154</code></th><td>Booted the unpatched <code>7.0.0-1024-nvidia</code> kernel</td><td>Upgrade to kernel 1025 and verify as in <a href="#s02">§02</a></td></tr>
               <tr><th scope="row"><code>ibv_reg_mr: Cannot allocate memory</code></th><td>Job launched over Tailscale SSH with an 8 MB memlock cap</td><td>Launch over LAN OpenSSH (<a href="#s06">§06</a>)</td></tr>
               <tr><th scope="row">PCIe <code>AER: Multiple Uncorrectable (Fatal)</code> storm</th><td>QSFP cable plugged or unplugged while powered</td><td>Power off every unit, recable, then power on (<a href="#s08">§08</a>)</td></tr>
@@ -477,6 +557,11 @@ for h in spark-1 spark-2 spark-3; do diff -u parity-spark-0.txt "parity-$h.txt";
           <article class="source-card" id="ref-forum-361294" data-category="forum"><div class="source-tags"><span>Forum</span><a href="#s07" aria-label="Section 07">07</a><a href="#s09" aria-label="Section 09">09</a></div><h3><a href="https://forums.developer.nvidia.com/t/361294">DGX Spark Performance Degradation: GPU Power Draw Issue</a></h3><p>NVIDIA Developer Forum thread 361294. Low-power GPU state that persists until AC is removed.</p></article>
           <article class="source-card" id="ref-forum-359969" data-category="forum"><div class="source-tags"><span>Forum</span><a href="#s09" aria-label="Section 09">09</a></div><h3><a href="https://forums.developer.nvidia.com/t/359969">Driver 590.48.01 Regression: UMA Memory Not Released After CUDA Process Exit</a></h3><p>NVIDIA Developer Forum thread 359969. Why the baseline stays on the 580 driver branch.</p></article>
           <article class="source-card" id="ref-forum-364093" data-category="forum"><div class="source-tags"><span>Forum</span><a href="#s08" aria-label="Section 08">08</a></div><h3><a href="https://forums.developer.nvidia.com/t/364093">GB10 QSFP56 Port Speed With a MikroTik CRS804-DDQ</a></h3><p>NVIDIA Developer Forum thread 364093. Link speed when connecting several GB10 systems to a MikroTik switch.</p></article>
+          <article class="source-card" id="ref-forum-379389" data-category="forum"><div class="source-tags"><span>Forum</span><a href="#s07" aria-label="Section 07">07</a></div><h3><a href="https://forums.developer.nvidia.com/t/379389">It Makes No Sense to Me Anymore to Run My Sparks Above a 1400–1700 MHz GPU Clock</a></h3><p>NVIDIA Developer Forum thread 379389. GPU clock sweep for decode, prefill, and energy per token.</p></article>
+          <article class="source-card" id="ref-forum-378315" data-category="forum"><div class="source-tags"><span>Forum</span><a href="#s07" aria-label="Section 07">07</a><a href="#s09" aria-label="Section 09">09</a></div><h3><a href="https://forums.developer.nvidia.com/t/378315">Hard Power-Off Under Sustained GPU Load at ~90 W</a></h3><p>NVIDIA Developer Forum thread 378315. Hard power-offs that persist after a full platform firmware update.</p></article>
+          <article class="source-card" id="ref-gh-hard-poweroff" data-category="forum"><div class="source-tags"><span>Forum</span><a href="#s07" aria-label="Section 07">07</a><a href="#s09" aria-label="Section 09">09</a></div><h3><a href="https://github.com/tonyd2wild/dgx-spark-hard-poweroff-fix">DGX Spark Hard Power-Off Fix</a></h3><p>tonyd2wild on GitHub. Diagnosing the log-less GB10 hard power-off and stopping it with a persistent GPU clock cap.</p></article>
+          <article class="source-card" id="ref-gh-sysctl-reserves" data-category="forum"><div class="source-tags"><span>Forum</span><a href="#s07" aria-label="Section 07">07</a></div><h3><a href="https://github.com/tonyd2wild/DeepSeek-V4.1-Flash-TP2-and-TP4-DGX-Sparks/issues/12">Memory Reserve Sysctls Cost Throughput at 5–6 Streams on 4× GB10</a></h3><p>GitHub issue 12 on tonyd2wild’s DGX Spark recipe. Why the baseline avoids large <code>min_free_kbytes</code> and <code>watermark_scale_factor</code> reserves.</p></article>
+          <article class="source-card" id="ref-x-headless-memory" data-category="forum"><div class="source-tags"><span>Forum</span><a href="#s07" aria-label="Section 07">07</a><a href="#s09" aria-label="Section 09">09</a></div><h3><a href="https://x.com/christopherowen/status/2122285115720048888">If You’re Running Headless Anyway, Recover the Memory and Reduce the Memory Fragmentation</a></h3><p>Christopher Owen (@christopherowen) on X. Headless DGX Spark memory recovery and fragmentation tuning.</p></article>
           <article class="source-card" id="ref-acer-gn100" data-category="hardware"><div class="source-tags"><span>Hardware</span><a href="#s01" aria-label="Section 01">01</a><a href="#s03" aria-label="Section 03">03</a></div><h3><a href="https://news.acer.com/acer-unveils-the-veriton-gn100-ai-mini-workstation-built-on-the-nvidia-gb10-superchip">Acer Unveils the Veriton GN100 AI Mini Workstation</a></h3><p>Acer. Announcement of the GB10-based OEM unit this runbook was tested on.</p></article>
           <article class="source-card" id="ref-cx7-datasheet" data-category="hardware"><div class="source-tags"><span>Hardware</span><a href="#s08" aria-label="Section 08">08</a></div><h3><a href="https://www.nvidia.com/content/dam/en-zz/Solutions/networking/ethernet-adapters/connectx-7-datasheet-Final.pdf">ConnectX-7 Datasheet</a></h3><p>NVIDIA. ConnectX-7 adapter capabilities, including RoCE and congestion control.</p></article>
         </div>
