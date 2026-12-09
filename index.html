@@ -1,0 +1,489 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="A field-tested runbook for taking an NVIDIA DGX Spark (GB10) from unboxing to a verified headless compute node and a ConnectX-7 RDMA fabric, tested on Acer Veriton GN100 units.">
+  <title>DGX Spark Initial Setup Guide</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&amp;family=IBM+Plex+Sans:wght@400;500;600&amp;family=Newsreader:opsz,wght@6..72,500;6..72,600&amp;display=swap">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to the guide</a>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top"><span class="brand-mark" aria-hidden="true">[ GB10 ]</span><span>DGX Spark Setup</span></a>
+      <div class="topbar-actions">
+        <button class="mobile-only" id="toc-toggle" type="button" aria-controls="toc" aria-expanded="false" hidden>Contents</button>
+        <button id="theme-toggle" type="button" hidden>Dark theme</button>
+        <a href="https://github.com/hyungtae/spark-setup">GitHub <span aria-hidden="true">↗</span></a>
+      </div>
+    </div>
+  </header>
+  <div class="container" id="top">
+    <section class="hero" aria-labelledby="page-title">
+      <p class="eyebrow">Hardware runbook · Updated <time datetime="2026-12">Dec 2026</time></p>
+      <h1 id="page-title">DGX Spark Initial Setup Guide</h1>
+      <p class="hero-deck">A field-tested order of operations for taking an NVIDIA DGX Spark (GB10) from unboxing to a verified headless compute node, then joining several units into a ConnectX-7 RDMA fabric. It was tested on Acer Veriton GN100 units. Most problems on GB10 come from doing the right steps in the wrong order, so the order is the point. Every hostname, address, and account below is a placeholder.</p>
+    </section>
+  </div>
+  <div class="container site-grid">
+    <aside class="toc-rail">
+      <nav class="toc" id="toc" aria-label="Table of contents">
+        <p class="toc-title">On this page</p>
+        <a class="toc-link" href="#overview"><span class="toc-num" aria-hidden="true">—</span><span>Order of operations</span></a>
+        <a class="toc-link" href="#baseline"><span class="toc-num" aria-hidden="true">—</span><span>Target baseline</span></a>
+        <a class="toc-link toc-divider" href="#s01"><span class="toc-num" aria-hidden="true">01</span><span>Before power-on</span></a>
+        <a class="toc-link" href="#s02"><span class="toc-num" aria-hidden="true">02</span><span>Kernel 1025 upgrade</span></a>
+        <a class="toc-link" href="#s03"><span class="toc-num" aria-hidden="true">03</span><span>Firmware and AC drain</span></a>
+        <a class="toc-link" href="#s04"><span class="toc-num" aria-hidden="true">04</span><span>Verify a clean boot</span></a>
+        <a class="toc-link" href="#s05"><span class="toc-num" aria-hidden="true">05</span><span>Remove desktop apps</span></a>
+        <a class="toc-link" href="#s06"><span class="toc-num" aria-hidden="true">06</span><span>Remote access and SSH</span></a>
+        <a class="toc-link" href="#s07"><span class="toc-num" aria-hidden="true">07</span><span>Headless mode and EC fix</span></a>
+        <a class="toc-link" href="#s08"><span class="toc-num" aria-hidden="true">08</span><span>ConnectX-7 fabric</span></a>
+        <a class="toc-link" href="#s09"><span class="toc-num" aria-hidden="true">09</span><span>Parity and troubleshooting</span></a>
+        <a class="toc-link toc-divider" href="#sources"><span class="toc-num" aria-hidden="true">—</span><span>References</span></a>
+      </nav>
+    </aside>
+    <main class="content" id="main" tabindex="-1">
+      <section class="chapter" id="overview" aria-labelledby="overview-title">
+        <div class="section-heading"><span class="section-number" aria-hidden="true">—</span><div class="heading-copy"><h2 id="overview-title">Order of operations</h2><button class="copy-anchor" data-anchor="overview" type="button" aria-label="Copy link to Order of operations" hidden>Copy link</button></div></div>
+        <p class="chapter-intro">Each step below is safe on its own but costly if you do it out of order. Follow the sequence on every unit; the linked sections have the commands and checks.</p>
+        <ol class="step-order">
+          <li><span><strong>Configure the switch port before power-on.</strong> Set the access VLAN before the 10 GbE port first gets a link. <a class="step-ref" href="#s01">§01</a></span></li>
+          <li><span><strong>Upgrade and verify before the first reboot.</strong> Go straight to kernel <code>7.0.0-1025-nvidia</code> and check GRUB before you restart. <a class="step-ref" href="#s02">§02</a></span></li>
+          <li><span><strong>Flash firmware, then drain AC power.</strong> Power off and unplug the brick for at least a minute; a warm reboot is not enough. <a class="step-ref" href="#s03">§03</a></span></li>
+          <li><span><strong>Run <code>apt-mark manual</code> right after purging apps.</strong> Do it before anything can run <code>autoremove</code>. <a class="step-ref" href="#s05">§05</a></span></li>
+          <li><span><strong>Switch sshd to keys only after the key test passes.</strong> Prove both login paths with your key first. <a class="step-ref" href="#s06">§06</a></span></li>
+          <li><span><strong>Cable QSFP only with every unit off.</strong> Never hot-plug ConnectX-7 cables. <a class="step-ref" href="#s08">§08</a></span></li>
+        </ol>
+        <div class="callout callout-warn" role="note">
+          <p class="callout-title"><strong>Trap 1: never boot the unpatched kernel <code>7.0.0-1024-nvidia</code>.</strong></p>
+          <p>Its <code>power_wrap</code> driver turns on DVFSRC, which leads to <code>Xid 13</code> (FECS UCODE Fatal Error) and then <code>Xid 154</code> (GPU Reset Required) within 1–45 minutes of boot. Upgrade straight to <code>7.0.0-1025-nvidia</code> together with <code>nvidia-spark-initcall-bl</code> <code>1.0-2</code>, which adds <code>initcall_blacklist=power_wrap_init</code>, before you reboot. See <a href="#s02">§02</a> and the <a href="#ref-forum-387397">forum report</a>.</p>
+        </div>
+        <div class="callout callout-warn" role="note">
+          <p class="callout-title"><strong>Trap 2: never run <code>apt autoremove --purge</code> after removing the bundled desktop apps.</strong></p>
+          <p>About 489 packages, including <code>xorg</code>, <code>nautilus</code>, and <code>nvidia-update-manager</code>, are installed only as dependencies of the <code>nvidia-system-station*</code> metapackages. Purging the apps orphans them, and the next autoremove deletes the desktop and update stack. Mark them manual immediately, as shown in <a href="#s05">§05</a>.</p>
+        </div>
+      </section>
+      <section class="chapter" id="baseline" aria-labelledby="baseline-title">
+        <div class="section-heading"><span class="section-number" aria-hidden="true">—</span><div class="heading-copy"><h2 id="baseline-title">Target baseline</h2><button class="copy-anchor" data-anchor="baseline" type="button" aria-label="Copy link to Target baseline" hidden>Copy link</button></div></div>
+        <p class="chapter-intro">This is the state every node should reach by the end of <a href="#s07">§07</a>. Use it as a checklist, and use the parity check in <a href="#s09">§09</a> to compare nodes.</p>
+        <div class="table-wrap" role="region" aria-labelledby="baseline-caption" tabindex="0">
+          <table>
+            <caption id="baseline-caption">Per-node target state</caption>
+            <thead><tr><th scope="col">Area</th><th scope="col">Target</th><th scope="col">Notes</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Image</th><td><code>DGX OS 7.2.3</code> / <code>OTA 7.6.0</code></td><td>Ubuntu 24.04.5 LTS, <code>aarch64</code>, board P4242</td></tr>
+              <tr><th scope="row">Kernel</th><td><code>7.0.0-1025-nvidia</code>, <code>GRUB_DEFAULT=0</code></td><td><code>initcall_blacklist=tegra234_cbb_init,power_wrap_init</code> plus <code>initcall_blacklist=efi_rtc_driver_init modprobe.blacklist=acpi_tad</code></td></tr>
+              <tr><th scope="row">GPU driver</th><td><code>580.178.04</code> (<code>nvidia-driver-580-open</code>)</td><td>Prebuilt modules, no DKMS; <code>nvidia-persistenced</code> enabled; avoid <code>590.x</code></td></tr>
+              <tr><th scope="row">NCCL / MPI</th><td><code>libnccl2</code> / <code>libnccl-dev</code> <code>2.32.6-1+cuda13.5</code></td><td><code>openmpi-bin</code> / <code>libopenmpi-dev</code> <code>4.1.6</code>, <code>cmake</code></td></tr>
+              <tr><th scope="row">Firmware</th><td>Acer GN100 LVFS: EC <code>0x03000508</code>, SoC <code>0x02009b0b</code>, USB-C PD <code>0x00000516</code></td><td>ConnectX-7 FW <code>28.50.1002</code></td></tr>
+              <tr><th scope="row">Network</th><td><code>enP7s7</code> 10 GbE</td><td>Static DHCP reservation on the router</td></tr>
+              <tr><th scope="row">sshd</th><td>Keys only</td><td>Password and keyboard-interactive login disabled</td></tr>
+              <tr><th scope="row">Runlevel</th><td><code>multi-user.target</code></td><td>+4.5–4.8% steady-state headroom versus the desktop</td></tr>
+              <tr><th scope="row">Timezone</th><td><code>Etc/UTC</code></td><td>Same on every node so logs line up</td></tr>
+              <tr><th scope="row">Time sync</th><td><code>chrony</code> with <code>rtcsync</code> disabled</td><td>Kernel status reports <code>STA_UNSYNC=True</code></td></tr>
+              <tr><th scope="row">Linger</th><td><code>Linger=yes</code></td><td>User services start at boot without a login</td></tr>
+              <tr><th scope="row">Docker</th><td><code>default-runtime: nvidia</code></td><td>Unlimited <code>memlock</code> default ulimit</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section class="chapter" id="s01" aria-labelledby="s01-title">
+        <div class="section-heading"><span class="section-number" aria-hidden="true">01</span><div class="heading-copy"><h2 id="s01-title">Before power-on and first boot</h2><button class="copy-anchor" data-anchor="s01" type="button" aria-label="Copy link to section 01" hidden>Copy link</button></div></div>
+        <p class="chapter-intro">A few decisions are cheap before the first boot and annoying afterward. Make them while the unit is still in the box.</p>
+        <ol class="rule-list">
+          <li><strong>Configure the switch port and VLAN before power-on.</strong> If you change the VLAN while the link stays up, NetworkManager keeps its old DHCP lease and the node sits on the wrong subnet. To recover, reapply the device or turn the switch port off and on. Power-cycling PoE on that port does nothing, because the unit runs from its own power brick.</li>
+          <li><strong>Use only the supplied 240 W power supply.</strong> Don’t substitute a USB-C laptop charger or a lower-rated brick.</li>
+          <li><strong>Leave the QSFP cables unplugged until <a href="#s08">§08</a>.</strong> The ConnectX-7 ports must only be cabled with the unit powered off.</li>
+          <li><strong>Finish the first-boot wizard consistently.</strong> Create the same <code>&lt;user&gt;</code> account on every unit, name the hosts <code>spark-0</code>, <code>spark-1</code>, and so on, add a DHCP reservation on your router for the <code>enP7s7</code> MAC address, and set the timezone to UTC.</li>
+        </ol>
+        <div class="cmd-block"><pre><code>sudo nmcli device reapply enP7s7</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <div class="cmd-block"><pre><code>sudo hostnamectl set-hostname spark-0
+ip -br link show enP7s7
+sudo timedatectl set-timezone Etc/UTC</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+      </section>
+      <section class="chapter" id="s02" aria-labelledby="s02-title">
+        <div class="section-heading"><span class="section-number" aria-hidden="true">02</span><div class="heading-copy"><h2 id="s02-title">Upgrade to kernel 1025 before rebooting</h2><button class="copy-anchor" data-anchor="s02" type="button" aria-label="Copy link to section 02" hidden>Copy link</button></div></div>
+        <p class="chapter-intro">The first full upgrade is the riskiest moment. Install everything in one pass, check the result, and only then reboot, so the unit never runs <code>7.0.0-1024-nvidia</code>.</p>
+        <div class="cmd-block"><pre><code>sudo apt update &amp;&amp; sudo apt full-upgrade</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <h3 class="sub-heading">Expected <code>openssh-server</code> failure on fresh units</h3>
+        <p>On fresh units, dpkg often stops while configuring <code>openssh-server</code>. Check what failed:</p>
+        <div class="cmd-block"><pre><code>sudo dpkg --configure -a 2&gt;&amp;1 | tail -40
+systemctl status ssh.service ssh.socket --no-pager
+sudo sshd -t</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Then reinstall the package without purging it, and let dpkg finish the remaining packages:</p>
+        <div class="cmd-block"><pre><code>sudo apt-get install --reinstall openssh-server
+sudo dpkg --configure -a</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <div class="callout" role="note"><p>Don’t purge <code>openssh-server</code>: that also removes <code>nvidia-system-extras</code>. If you ever have to, reinstall both and mark them manual straight away with <code>sudo apt-get install openssh-server nvidia-system-extras &amp;&amp; sudo apt-mark manual openssh-server nvidia-system-extras</code>.</p></div>
+        <h3 class="sub-heading">Verify before the first reboot</h3>
+        <div class="cmd-block"><pre><code>dpkg -l nvidia-spark-initcall-bl | tail -1
+ls /boot/vmlinuz-*
+grep ^GRUB_DEFAULT /etc/default/grub</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Expect <code>nvidia-spark-initcall-bl</code> at version <code>1.0-2</code>, <code>7.0.0-1025-nvidia</code> as the newest kernel image, and <code>GRUB_DEFAULT=0</code> so GRUB boots the newest kernel. If <code>GRUB_DEFAULT</code> is anything else, reset it:</p>
+        <div class="cmd-block"><pre><code>sudo sed -i 's/^GRUB_DEFAULT=.*/GRUB_DEFAULT=0/' /etc/default/grub &amp;&amp; sudo update-grub</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>When all three checks pass, run <code>sudo reboot</code>.</p>
+        <h3 class="sub-heading">Pinning a specific kernel</h3>
+        <p>To hold a node on a specific kernel even after newer ones install, point <code>GRUB_DEFAULT</code> at its submenu entry. The entry IDs include the root filesystem UUID, so read it from the running system instead of copying one from another node:</p>
+        <div class="cmd-block"><pre><code>K=7.0.0-1025-nvidia
+U=$(findmnt -no UUID /)
+sudo sed -i "s/^GRUB_DEFAULT=.*/GRUB_DEFAULT=\"gnulinux-advanced-$U&gt;gnulinux-$K-advanced-$U\"/" /etc/default/grub &amp;&amp; sudo update-grub
+sudo grep -c "gnulinux-$K-advanced-$U" /boot/grub/grub.cfg</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>A count of zero means the entry doesn’t exist and GRUB will fall back to the first entry; fix the kernel name before rebooting. Don’t count on the older 6.11 kernel as a fallback: the upgrade removes its NVIDIA modules, so it boots without a working GPU driver.</p>
+      </section>
+      <section class="chapter" id="s03" aria-labelledby="s03-title">
+        <div class="section-heading"><span class="section-number" aria-hidden="true">03</span><div class="heading-copy"><h2 id="s03-title">Firmware updates and a full AC power drain</h2><button class="copy-anchor" data-anchor="s03" type="button" aria-label="Copy link to section 03" hidden>Copy link</button></div></div>
+        <p class="chapter-intro">OEM units get EC, SoC, and USB-C PD firmware through LVFS. The flash only fully takes effect after a cold start with the power brick unplugged.</p>
+        <div class="cmd-block"><pre><code>sudo fwupdmgr refresh &amp;&amp; sudo fwupdmgr upgrade</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <ol class="rule-list">
+          <li><strong>Expect about 10 minutes of apparent freeze.</strong> The flash shows little progress. Don’t cut power while it runs.</li>
+          <li><strong>Drain AC power.</strong> Run <code>sudo poweroff</code>, unplug the power brick from the wall for at least one minute, then plug it back in and power on. A warm reboot can leave GPU firmware half-activated.</li>
+          <li><strong>Verify the versions.</strong> Run <code>fwupdmgr get-devices</code> and compare against the <a href="#baseline">target baseline</a>.</li>
+        </ol>
+        <div class="cmd-block"><pre><code>fwupdmgr get-devices</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <div class="callout callout-warn" role="note">
+          <p class="callout-title"><strong>Only flash firmware meant for your exact unit.</strong></p>
+          <p>Never flash Founders Edition firmware onto an OEM unit such as the Acer GN100. Never pass <code>--force</code> to <code>fwupdmgr</code>, and never downgrade the USB-C PD firmware.</p>
+        </div>
+        <p><strong>Optional UEFI tip for headless nodes:</strong> set <em>Display Reserved Memory</em> to 0.5 GB. The default is 2 GB and the minimum is 512 MB; a node without a display doesn’t need the rest, so it goes back to unified memory.</p>
+      </section>
+      <section class="chapter" id="s04" aria-labelledby="s04-title">
+        <div class="section-heading"><span class="section-number" aria-hidden="true">04</span><div class="heading-copy"><h2 id="s04-title">Verify the kernel, driver, and a clean boot</h2><button class="copy-anchor" data-anchor="s04" type="button" aria-label="Copy link to section 04" hidden>Copy link</button></div></div>
+        <p class="chapter-intro">After the AC drain, confirm that the node runs the patched kernel with the prebuilt driver and that the <code>power_wrap</code> fix is active.</p>
+        <div class="cmd-block"><pre><code>uname -r
+cat /proc/driver/nvidia/version | head -1
+modinfo -F filename nvidia
+nvidia-smi --query-gpu=name,driver_version --format=csv,noheader</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Expect <code>7.0.0-1025-nvidia</code>, driver <code>580.178.04</code>, and a module path under <code>nvidia-580-open</code>, not <code>updates/dkms</code>.</p>
+        <div class="cmd-block"><pre><code>journalctl -k -b 0 | grep -c Xid
+sudo dmesg | grep -i -E 'power_wrap|dvfsrc'
+grep -o 'initcall_blacklist=[^ ]*' /proc/cmdline</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Expect a count of <code>0</code>, a <code>blacklisting initcall power_wrap_init</code> line, no <code>DVFSRC: enabled</code> line, and a blacklist that includes <code>power_wrap_init</code>.</p>
+        <div class="cmd-block"><pre><code>apt-mark showhold</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>The list should be empty. A leftover hold quietly blocks later kernel and driver fixes.</p>
+        <h3 class="sub-heading">Trial newer kernels on one node first</h3>
+        <p>When a newer kernel arrives, boot it once on a single node with <code>grub-reboot</code>. The choice lasts only for the next boot, so a failure recovers with a power cycle.</p>
+        <div class="cmd-block"><pre><code>K=7.0.0-10NN-nvidia
+U=$(findmnt -no UUID /)
+sudo grub-reboot "gnulinux-advanced-$U&gt;gnulinux-$K-advanced-$U" &amp;&amp; sudo reboot</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Soak it for 24 hours under a real workload while watching the kernel log, and include an HDMI plug and unplug test. Roll it out to the rest of the fleet only if the log stays clean.</p>
+        <div class="cmd-block"><pre><code>sudo journalctl -k -f | grep -E --line-buffered 'NVRM: Xid|Oops|BUG:'</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+      </section>
+      <section class="chapter" id="s05" aria-labelledby="s05-title">
+        <div class="section-heading"><span class="section-number" aria-hidden="true">05</span><div class="heading-copy"><h2 id="s05-title">Remove bundled desktop apps safely</h2><button class="copy-anchor" data-anchor="s05" type="button" aria-label="Copy link to section 05" hidden>Copy link</button></div></div>
+        <p class="chapter-intro">Removing the bundled apps is fine. What breaks systems is the <code>autoremove</code> that usually follows, because the desktop stack hangs off the <code>nvidia-system-station*</code> metapackages.</p>
+        <div class="cmd-block"><pre><code>sudo apt purge 'libreoffice*' aisleriot gnome-mahjongg gnome-mines gnome-sudoku thunderbird rhythmbox shotwell transmission-gtk cheese remmina totem simple-scan usb-creator-gtk deja-dup gnome-calendar</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Immediately mark everything that autoremove would now take as manually installed, then confirm nothing is left to remove:</p>
+        <div class="cmd-block"><pre><code>apt-get -s autoremove | awk '/^Remv/{print $2}' | xargs -r sudo apt-mark manual
+apt-get -s autoremove | grep -c '^Remv'</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>The count must be <code>0</code>. If you later reinstall any of these packages, use <code>sudo apt install --no-install-recommends</code> so recommended packages don’t pull the desktop apps back in.</p>
+        <h3 class="sub-heading">Optional headless snap cleanup</h3>
+        <p>On a node that never shows a desktop, you can also remove the desktop snaps and their runtimes. Keep <code>snapd</code>, <code>bare</code>, <code>core22</code>, and <code>core24</code>.</p>
+        <div class="cmd-block"><pre><code>sudo snap remove firefox thunderbird snap-store firmware-updater snapd-desktop-integration gnome-42-2204 gnome-46-2404 gnome-core26 gtk-common-themes mesa-2404 mesa-2604 core26
+snap list</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+      </section>
+      <section class="chapter" id="s06" aria-labelledby="s06-title">
+        <div class="section-heading"><span class="section-number" aria-hidden="true">06</span><div class="heading-copy"><h2 id="s06-title">Remote access, SSH hardening, and optional NAS</h2><button class="copy-anchor" data-anchor="s06" type="button" aria-label="Copy link to section 06" hidden>Copy link</button></div></div>
+        <p class="chapter-intro">Set up two independent ways in, LAN OpenSSH and Tailscale SSH, prove that your key works on both, and only then turn off password login.</p>
+        <h3 class="sub-heading">Tailscale</h3>
+        <div class="cmd-block"><pre><code>curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up --ssh --advertise-tags=tag:spark
+systemctl is-enabled tailscaled; systemctl is-active tailscaled; tailscale ip -4</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>A minimal tailnet policy that lets you reach the tagged nodes and log in as <code>&lt;user&gt;</code>:</p>
+        <div class="cmd-block"><pre><code>{
+  "tagOwners": {
+    "tag:spark": ["&lt;you@example.com&gt;"]
+  },
+  "grants": [
+    { "src": ["&lt;you@example.com&gt;"], "dst": ["tag:spark"], "ip": ["*"] }
+  ],
+  "ssh": [
+    {
+      "action": "accept",
+      "src": ["&lt;you@example.com&gt;"],
+      "dst": ["tag:spark"],
+      "users": ["&lt;user&gt;"]
+    }
+  ]
+}</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <h3 class="sub-heading">Install your key and test both paths</h3>
+        <p>Push your public key over Tailscale SSH, which doesn’t need a password:</p>
+        <div class="cmd-block"><pre><code>cat ~/.ssh/id_ed25519.pub | tailscale ssh &lt;user&gt;@spark-0 'mkdir -p ~/.ssh &amp;&amp; chmod 700 ~/.ssh &amp;&amp; cat &gt;&gt; ~/.ssh/authorized_keys &amp;&amp; chmod 600 ~/.ssh/authorized_keys'</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Make sure plain <code>ssh</code> reaches the LAN address, not the tailnet one, so the test really goes through OpenSSH. A client entry does this (the address is an example):</p>
+        <div class="cmd-block"><pre><code>Host spark-0
+  HostName 192.168.10.101
+  User &lt;user&gt;</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <div class="cmd-block"><pre><code>ssh &lt;user&gt;@spark-0 true &amp;&amp; tailscale ssh &lt;user&gt;@spark-0 true &amp;&amp; echo ok</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <h3 class="sub-heading">Switch sshd to keys only</h3>
+        <p>Only after the test prints <code>ok</code>, disable password and keyboard-interactive login. The <code>10-</code> prefix matters: sshd uses the first value it reads, and this file sorts before the image’s own drop-ins.</p>
+        <div class="cmd-block"><pre><code>printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' | sudo tee /etc/ssh/sshd_config.d/10-keys-only.conf
+sudo sshd -t &amp;&amp; sudo systemctl reload ssh
+sudo sshd -T | grep -E '^(passwordauthentication|kbdinteractiveauthentication) '</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Expect <code>passwordauthentication no</code> and <code>kbdinteractiveauthentication no</code>.</p>
+        <div class="callout callout-warn" role="note">
+          <p class="callout-title"><strong>Tailscale SSH caps locked memory at 8 MB, which breaks RDMA.</strong></p>
+          <p>Tailscale SSH skips PAM, so sessions keep an 8192 KiB <code>ulimit -l</code>. RDMA jobs launched from those sessions fail with <code>ibv_reg_mr: Cannot allocate memory</code>. Always launch RDMA and MPI work over LAN OpenSSH. Compare <code>ssh &lt;user&gt;@spark-0 'ulimit -l'</code> with <code>tailscale ssh &lt;user&gt;@spark-0 'ulimit -l'</code> to see the difference.</p>
+        </div>
+        <h3 class="sub-heading">Optional quality-of-life</h3>
+        <p>If you use Ghostty, copy its terminfo entry to the node. If you use byobu, <code>byobu-enable-prompt</code> turns on its status-aware prompt.</p>
+        <div class="cmd-block"><pre><code>infocmp -x xterm-ghostty | ssh &lt;user&gt;@spark-0 -- tic -x -</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <h3 class="sub-heading">Optional NAS automount</h3>
+        <p>A systemd automount mounts the SMB share on first access and doesn’t block boot when the NAS is offline. Keep the credentials in a root-only file:</p>
+        <div class="cmd-block"><pre><code>sudo apt install cifs-utils
+sudo install -m 0600 /dev/null /etc/nas.cred
+printf 'username=%s\npassword=%s\n' '&lt;nas-user&gt;' '&lt;nas-password&gt;' | sudo tee /etc/nas.cred &gt;/dev/null
+sudo mkdir -p /mnt/nas
+echo '//&lt;nas-ip&gt;/&lt;share&gt; /mnt/nas cifs credentials=/etc/nas.cred,uid=1000,gid=1000,file_mode=0644,dir_mode=0755,_netdev,nofail,x-systemd.automount,x-systemd.mount-timeout=30 0 0' | sudo tee -a /etc/fstab
+sudo systemctl daemon-reload &amp;&amp; sudo systemctl restart remote-fs.target
+ls /mnt/nas</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+      </section>
+      <section class="chapter" id="s07" aria-labelledby="s07-title">
+        <div class="section-heading"><span class="section-number" aria-hidden="true">07</span><div class="heading-copy"><h2 id="s07-title">Headless mode, EC power-latch fix, and OS tuning</h2><button class="copy-anchor" data-anchor="s07" type="button" aria-label="Copy link to section 07" hidden>Copy link</button></div></div>
+        <p class="chapter-intro">Turn the unit into a compute node: no desktop session, user services that start at boot, a time setup that avoids the GB10 power latch, and container and collective-communication defaults.</p>
+        <h3 class="sub-heading">Boot to the console</h3>
+        <p>Booting to <code>multi-user.target</code> gave 4.5–4.8% more steady-state throughput than the desktop.</p>
+        <div class="cmd-block"><pre><code>sudo systemctl set-default multi-user.target &amp;&amp; sudo reboot</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Enable linger so your user services run without a login, then check that the boot-time services are enabled:</p>
+        <div class="cmd-block"><pre><code>sudo loginctl enable-linger &lt;user&gt;
+loginctl show-user &lt;user&gt; -p Linger
+systemctl is-enabled tailscaled nvidia-persistenced ssh.socket ssh.service
+systemctl get-default</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <h3 class="sub-heading">GB10 EC hardware-clock and 14 W power-latch fix</h3>
+        <div class="callout callout-warn" role="note">
+          <p class="callout-title"><strong>Writing the hardware clock can latch the GPU at about 14 W.</strong></p>
+          <p>The Microchip MEC172x embedded controller has a mailbox race. When <code>systemd-timesyncd</code> writes the RTC (through <code>CONFIG_RTC_SYSTOHC</code>) at the same moment as Arm FF-A/ACPI polling, the EC’s power-budget publisher can stall. The GPU then stays at about 611 MHz and 12.5–14 W under load. Warm reboots don’t clear it; only unplugging AC power for 1–5 minutes does.</p>
+        </div>
+        <p>The fix is to stop the OS from ever writing the hardware clock. Replace <code>systemd-timesyncd</code> with <code>chrony</code> (installing it removes timesyncd) and turn off its <code>rtcsync</code> directive:</p>
+        <div class="cmd-block"><pre><code>sudo apt install chrony
+sudo sed -i 's/^rtcsync/# rtcsync/' /etc/chrony/chrony.conf
+sudo systemctl enable --now chrony
+sudo systemctl restart chrony</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Then keep the kernel away from the EFI RTC and the ACPI time-and-alarm device:</p>
+        <div class="cmd-block"><pre><code>echo 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT initcall_blacklist=efi_rtc_driver_init modprobe.blacklist=acpi_tad"' | sudo tee /etc/default/grub.d/zz-no-hardware-clock.cfg
+sudo update-grub
+sudo reboot</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>After the reboot, chrony should be synchronized while the kernel clock status stays unsynchronized. That flag is what stops the kernel’s periodic RTC write.</p>
+        <div class="cmd-block"><pre><code>chronyc tracking | grep 'Leap status'
+python3 -c 'import ctypes; b = ctypes.create_string_buffer(256); ctypes.CDLL(None).adjtimex(b); print("STA_UNSYNC=%s" % bool(int.from_bytes(b.raw[40:44], "little") &amp; 0x40))'</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Expect <code>Leap status : Normal</code> and <code>STA_UNSYNC=True</code>.</p>
+        <h3 class="sub-heading">OS and compute tuning</h3>
+        <p>Allow unprivileged user namespaces for sandboxed tools and rootless containers, allow GPU profiling without root, and raise NVMe read-ahead for large sequential model loads:</p>
+        <div class="cmd-block"><pre><code>echo 'kernel.apparmor_restrict_unprivileged_userns = 0' | sudo tee /etc/sysctl.d/60-userns.conf
+sudo sysctl --system
+echo 'options nvidia NVreg_RestrictProfilingToAdminUsers=0' | sudo tee /etc/modprobe.d/nvidia-profiling.conf
+sudo update-initramfs -u
+echo 'ACTION=="add|change", KERNEL=="nvme[0-9]*n[0-9]*", ENV{DEVTYPE}=="disk", ATTR{queue/read_ahead_kb}="8192"' | sudo tee /etc/udev/rules.d/60-nvme-read-ahead.rules
+sudo udevadm control --reload &amp;&amp; sudo udevadm trigger --subsystem-match=block</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <h3 class="sub-heading">Docker</h3>
+        <p>Make the NVIDIA runtime the default and remove the locked-memory limit for containers:</p>
+        <div class="cmd-block"><pre><code>sudo usermod -aG docker &lt;user&gt;
+sudo nvidia-ctk runtime configure --runtime=docker --set-as-default</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Then add <code>default-ulimits</code> so <code>/etc/docker/daemon.json</code> reads:</p>
+        <div class="cmd-block"><pre><code>{
+  "default-runtime": "nvidia",
+  "runtimes": {
+    "nvidia": {
+      "args": [],
+      "path": "nvidia-container-runtime"
+    }
+  },
+  "default-ulimits": {
+    "memlock": { "Name": "memlock", "Hard": -1, "Soft": -1 }
+  }
+}</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <div class="cmd-block"><pre><code>sudo systemctl restart docker
+docker info --format '{{.DefaultRuntime}}'</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Log out and back in for the group change to apply. RDMA containers still need <code>--device=/dev/infiniband --cap-add=IPC_LOCK</code>.</p>
+        <h3 class="sub-heading">NCCL and MPI</h3>
+        <p>Pin NCCL to the tested build, and don’t fall back to <code>2.28.9</code>. Build <code>nccl-tests</code> for the fabric checks in <a href="#s08">§08</a>.</p>
+        <div class="cmd-block"><pre><code>sudo apt install libnccl2=2.32.6-1+cuda13.5 libnccl-dev=2.32.6-1+cuda13.5 openmpi-bin libopenmpi-dev cmake
+git clone https://github.com/NVIDIA/nccl-tests.git ~/nccl-tests
+make -C ~/nccl-tests -j MPI=1 MPI_HOME=/usr/lib/aarch64-linux-gnu/openmpi CUDA_HOME=/usr/local/cuda</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+      </section>
+      <section class="chapter" id="s08" aria-labelledby="s08-title">
+        <div class="section-heading"><span class="section-number" aria-hidden="true">08</span><div class="heading-copy"><h2 id="s08-title">Multi-node ConnectX-7 fabric (ring and switched RoCEv2)</h2><button class="copy-anchor" data-anchor="s08" type="button" aria-label="Copy link to section 08" hidden>Copy link</button></div></div>
+        <p class="chapter-intro">Each Spark has two QSFP ports on a ConnectX-7 NIC. Four units can form a switchless ring, or connect through a 400G switch with RoCEv2 flow control.</p>
+        <div class="callout callout-warn" role="note">
+          <p class="callout-title"><strong>Plug and unplug QSFP cables only with every unit powered off.</strong></p>
+          <p>Hot-plugging a live port can set off a storm of PCIe <code>AER: Multiple Uncorrectable (Fatal)</code> errors. Power everything down, cable, then power up. See the <a href="#ref-forum-384436">AER storm report</a>.</p>
+        </div>
+        <p>On the first boot with a cable installed, <code>nvidia-spark-mlnx-firmware-manager</code> flashes ConnectX-7 firmware <code>28.50.1002</code>. It activates on the next reboot, so reboot once more before testing.</p>
+        <p>Each QSFP port reaches the SoC over two PCIe halves, so it shows up as two network interfaces and two RDMA devices. Give every half a static address with MTU 9000 and IPv6 disabled, and delete the automatic DHCP profiles that otherwise keep retrying on these links.</p>
+        <div class="table-wrap" role="region" aria-labelledby="cx7-caption" tabindex="0">
+          <table>
+            <caption id="cx7-caption">ConnectX-7 device names per QSFP port</caption>
+            <thead><tr><th scope="col">Port</th><th scope="col">Half A (netdev / RDMA)</th><th scope="col">Half B (netdev / RDMA)</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">QSFP 0</th><td><code>enp1s0f0np0</code> / <code>rocep1s0f0</code></td><td><code>enP2p1s0f0np0</code> / <code>roceP2p1s0f0</code></td></tr>
+              <tr><th scope="row">QSFP 1</th><td><code>enp1s0f1np1</code> / <code>rocep1s0f1</code></td><td><code>enP2p1s0f1np1</code> / <code>roceP2p1s0f1</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="cmd-block"><pre><code>rdma link show
+nmcli -t -f NAME,DEVICE connection show
+sudo nmcli connection delete '&lt;auto-profile-name&gt;'
+sudo nmcli connection add type ethernet ifname enp1s0f1np1 con-name cx7-enp1s0f1np1 ipv4.method manual ipv4.addresses 10.10.0.1/24 ipv6.method disabled 802-3-ethernet.mtu 9000</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <h3 class="sub-heading">Switchless 4-node QSFP ring</h3>
+        <p>Cable each node’s QSFP 1 to the next node’s QSFP 0, and close the ring from <code>spark-3</code> back to <code>spark-0</code>. Give every link half its own <code>/24</code>. In this example the host octet is the node index plus one, so <code>spark-2</code> is <code>.3</code> on both of its links.</p>
+        <div class="table-wrap" role="region" aria-labelledby="ring-caption" tabindex="0">
+          <table>
+            <caption id="ring-caption">Example ring addressing (RFC 1918, adjust to your network)</caption>
+            <thead><tr><th scope="col">Link</th><th scope="col">Cable</th><th scope="col">Half A subnet</th><th scope="col">Half B subnet</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">0</th><td><code>spark-0</code> QSFP 1 ↔ <code>spark-1</code> QSFP 0</td><td><code>10.10.0.0/24</code></td><td><code>10.10.1.0/24</code></td></tr>
+              <tr><th scope="row">1</th><td><code>spark-1</code> QSFP 1 ↔ <code>spark-2</code> QSFP 0</td><td><code>10.10.2.0/24</code></td><td><code>10.10.3.0/24</code></td></tr>
+              <tr><th scope="row">2</th><td><code>spark-2</code> QSFP 1 ↔ <code>spark-3</code> QSFP 0</td><td><code>10.10.4.0/24</code></td><td><code>10.10.5.0/24</code></td></tr>
+              <tr><th scope="row">3</th><td><code>spark-3</code> QSFP 1 ↔ <code>spark-0</code> QSFP 0</td><td><code>10.10.6.0/24</code></td><td><code>10.10.7.0/24</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Have <code>mpirun</code> start every remote daemon from the launch node instead of relaying through other nodes:</p>
+        <div class="cmd-block"><pre><code>mkdir -p ~/.openmpi
+echo 'plm_rsh_no_tree_spawn = 1' &gt;&gt; ~/.openmpi/mca-params.conf</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>With NCCL 2.32.6, list all four RDMA devices and turn on subnet-aware routing so each peer is reached over the link that shares its subnet. Leave NIC merging at its default (on). With merging off, queue pairs time out moving from <code>INIT</code> to <code>RTR</code>. Bootstrap traffic stays on the 10 GbE port.</p>
+        <div class="cmd-block"><pre><code>mpirun -np 4 -H spark-0,spark-1,spark-2,spark-3 \
+  --mca btl_tcp_if_include enP7s7 --mca oob_tcp_if_include enP7s7 \
+  -x NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0,rocep1s0f1,roceP2p1s0f1 \
+  -x NCCL_IB_SUBNET_AWARE_ROUTING=1 \
+  -x NCCL_IB_SUBNET_PREFIX_LEN=24 \
+  -x NCCL_SOCKET_IFNAME=enP7s7 \
+  ~/nccl-tests/build/all_reduce_perf -b 8 -e 2G -f 2 -g 1 &lt; /dev/null</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>The <code>&lt; /dev/null</code> keeps <code>mpirun</code> from reading your terminal. Expect about 23.85–23.96 GB/s bus bandwidth at the large message sizes.</p>
+        <h3 class="sub-heading">Switched fabric (MikroTik CRS804-4DDQ-hRM with RoCEv2 PFC and ECN)</h3>
+        <p>Use passive 400G QSFP-DD to 2×200G QSFP56 breakout DACs, so each switch port serves two Spark QSFP ports. Fix the Spark-facing ports at 200G with autonegotiation off, and turn off 802.3x global pause so that only priority flow control (PFC) pauses traffic. The RouterOS 7.25.2 configuration below marks RoCE traffic as DSCP 26 on traffic class 3 with ECN and PFC, and congestion notifications (CNP) as DSCP 48 on strict-priority traffic class 6:</p>
+        <div class="cmd-block"><pre><code>/interface/ethernet/set &lt;spark-ports&gt; speed=200G-baseCR4 auto-negotiation=no tx-flow-control=off rx-flow-control=off
+/interface/ethernet/switch/set switch1 qos-hw-offloading=yes
+/interface/ethernet/switch/qos/profile/add name=roce dscp=26 traffic-class=3
+/interface/ethernet/switch/qos/profile/add name=cnp dscp=48 traffic-class=6
+/interface/ethernet/switch/qos/tx-manager/queue/set [find tx-manager=default traffic-class=3] ecn=yes
+/interface/ethernet/switch/qos/tx-manager/queue/set [find tx-manager=default traffic-class=6] schedule=strict-priority
+/interface/ethernet/switch/qos/priority-flow-control/add name=pfc-tc3 traffic-class=3 rx=yes tx=yes
+/interface/ethernet/switch/qos/port/set &lt;spark-ports&gt; trust-l3=keep pfc=pfc-tc3 egress-rate-queue3=200G</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>On the hosts, put QSFP 0 on one rail subnet and QSFP 1 on the other, with a separate address for each PCIe half:</p>
+        <div class="table-wrap" role="region" aria-labelledby="rail-caption" tabindex="0">
+          <table>
+            <caption id="rail-caption">Example dual-rail addressing (RFC 1918, adjust to your network)</caption>
+            <thead><tr><th scope="col">Node</th><th scope="col">Rail 0: QSFP 0 halves A / B</th><th scope="col">Rail 1: QSFP 1 halves A / B</th></tr></thead>
+            <tbody>
+              <tr><th scope="row"><code>spark-0</code></th><td><code>10.20.0.10</code> / <code>10.20.0.20</code></td><td><code>10.20.1.10</code> / <code>10.20.1.20</code></td></tr>
+              <tr><th scope="row"><code>spark-1</code></th><td><code>10.20.0.11</code> / <code>10.20.0.21</code></td><td><code>10.20.1.11</code> / <code>10.20.1.21</code></td></tr>
+              <tr><th scope="row"><code>spark-2</code></th><td><code>10.20.0.12</code> / <code>10.20.0.22</code></td><td><code>10.20.1.12</code> / <code>10.20.1.22</code></td></tr>
+              <tr><th scope="row"><code>spark-3</code></th><td><code>10.20.0.13</code> / <code>10.20.0.23</code></td><td><code>10.20.1.13</code> / <code>10.20.1.23</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Because two interfaces share each subnet, make each one answer ARP only for its own address and relax reverse-path filtering:</p>
+        <div class="cmd-block"><pre><code>printf '%s\n' 'net.ipv4.conf.all.arp_ignore = 1' 'net.ipv4.conf.all.arp_announce = 2' 'net.ipv4.conf.all.rp_filter = 2' 'net.ipv4.conf.default.rp_filter = 2' | sudo tee /etc/sysctl.d/60-cx7-fabric.conf
+sudo sysctl --system</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Apply the matching NIC settings at every boot: global pause off, trust DSCP, map DSCP 26 to priority 3 and 48 to priority 6, PFC on priority 3, ETS with 80% for traffic class 3 and strict priority for class 6, and a default RDMA-CM type of service of 106 (DSCP 26 with ECN-capable transport).</p>
+        <div class="cmd-block"><pre><code>sudo tee /usr/local/sbin/cx7-roce-dcb &gt;/dev/null &lt;&lt;'EOF'
+#!/bin/sh
+set -eu
+for dev in enp1s0f0np0 enP2p1s0f0np0 enp1s0f1np1 enP2p1s0f1np1; do
+  ethtool -A "$dev" rx off tx off
+  mlnx_qos -i "$dev" --trust=dscp
+  mlnx_qos -i "$dev" --dscp2prio set,26,3
+  mlnx_qos -i "$dev" --dscp2prio set,48,6
+  mlnx_qos -i "$dev" --prio_tc 0,1,2,3,4,5,6,7 --pfc 0,0,0,1,0,0,0,0 --tsa ets,ets,ets,ets,ets,ets,strict,ets --tcbw 15,1,1,80,1,1,0,1
+done
+for rdev in rocep1s0f0 roceP2p1s0f0 rocep1s0f1 roceP2p1s0f1; do
+  cma_roce_tos -d "$rdev" -t 106
+done
+EOF
+sudo chmod 755 /usr/local/sbin/cx7-roce-dcb
+sudo tee /etc/systemd/system/cx7-roce-dcb.service &gt;/dev/null &lt;&lt;'EOF'
+[Unit]
+Description=ConnectX-7 RoCEv2 DCB settings
+After=network-online.target
+Wants=network-online.target
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cx7-roce-dcb
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload &amp;&amp; sudo systemctl enable --now cx7-roce-dcb.service</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Verify the service, the NIC settings, and the congestion counters:</p>
+        <div class="cmd-block"><pre><code>systemctl is-active cx7-roce-dcb.service
+ethtool -a enp1s0f0np0
+mlnx_qos -i enp1s0f0np0
+grep . /sys/class/infiniband/rocep1s0f0/ports/1/hw_counters/{np_cnp_sent,rp_cnp_handled,np_ecn_marked_roce_packets}</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <p>Run the same <code>all_reduce_perf</code> command as the ring, adding <code>-x NCCL_IB_TC=106</code> so NCCL’s queue pairs use the RoCE class. Expect about 24.08–24.15 GB/s bus bandwidth at 2 GiB, with zero drops on the switch.</p>
+      </section>
+      <section class="chapter" id="s09" aria-labelledby="s09-title">
+        <div class="section-heading"><span class="section-number" aria-hidden="true">09</span><div class="heading-copy"><h2 id="s09-title">Fleet parity and troubleshooting quick reference</h2><button class="copy-anchor" data-anchor="s09" type="button" aria-label="Copy link to section 09" hidden>Copy link</button></div></div>
+        <p class="chapter-intro">Nodes drift. Collect the same facts from every node and diff them against <code>spark-0</code>; any difference is either intended or a bug.</p>
+        <div class="cmd-block"><pre><code>for h in spark-0 spark-1 spark-2 spark-3; do
+  ssh "$h" 'uname -r
+    dpkg-query -W nvidia-driver-580-open nvidia-spark-initcall-bl libnccl2 openmpi-bin docker-ce chrony
+    grep -o "initcall_blacklist=[^ ]*\|modprobe.blacklist=[^ ]*" /proc/cmdline
+    apt-mark showhold
+    timedatectl show -p Timezone -p NTP
+    loginctl show-user "$USER" -p Linger
+    ethtool -i enp1s0f0np0 | grep -E "^(driver|version|firmware-version)"
+    snap list
+    cat /etc/docker/daemon.json' &gt; "parity-$h.txt" 2&gt;&amp;1
+done
+for h in spark-1 spark-2 spark-3; do diff -u parity-spark-0.txt "parity-$h.txt"; done</code></pre><button class="copy-cmd" type="button" aria-label="Copy command" hidden>Copy</button></div>
+        <div class="table-wrap" role="region" aria-labelledby="trouble-caption" tabindex="0">
+          <table>
+            <caption id="trouble-caption">Symptoms, causes, and fixes</caption>
+            <thead><tr><th scope="col">Symptom</th><th scope="col">Cause</th><th scope="col">Fix</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">GPU stuck near 611 MHz and 12.5–14 W under load, surviving warm reboots</th><td>EC power-budget latch from the RTC mailbox race</td><td>Run <code>sudo poweroff</code>, unplug AC for 1–5 minutes, then apply the <a href="#s07">§07</a> chrony and no-RTC fix</td></tr>
+              <tr><th scope="row">Free memory shrinks after CUDA processes exit</th><td>UMA memory leak in driver <code>590.x</code></td><td>Stay on <code>580.178.04</code> (<code>nvidia-driver-580-open</code>)</td></tr>
+              <tr><th scope="row"><code>nvidia-smi</code> shows “Memory-Usage: Not Supported”</th><td>Expected: GB10 has unified memory, not a dedicated framebuffer</td><td>Read <code>MemTotal</code> and <code>MemAvailable</code> from <code>/proc/meminfo</code></td></tr>
+              <tr><th scope="row"><code>MemAvailable</code> stays low after a model unloads</th><td>Page cache still holds the model files</td><td>Reset with <code>sync; echo 3 | sudo tee /proc/sys/vm/drop_caches</code> before benchmarking</td></tr>
+              <tr><th scope="row">Bus bandwidth dips for 128 KiB–2 MiB messages</th><td>Known mid-size NCCL dip on this fabric, not a link fault</td><td>Judge the fabric by large-message bandwidth and drop counters</td></tr>
+              <tr><th scope="row"><code>Xid 13</code> followed by <code>Xid 154</code></th><td>Booted the unpatched <code>7.0.0-1024-nvidia</code> kernel</td><td>Upgrade to kernel 1025 and verify as in <a href="#s02">§02</a></td></tr>
+              <tr><th scope="row"><code>ibv_reg_mr: Cannot allocate memory</code></th><td>Job launched over Tailscale SSH with an 8 MB memlock cap</td><td>Launch over LAN OpenSSH (<a href="#s06">§06</a>)</td></tr>
+              <tr><th scope="row">PCIe <code>AER: Multiple Uncorrectable (Fatal)</code> storm</th><td>QSFP cable plugged or unplugged while powered</td><td>Power off every unit, recable, then power on (<a href="#s08">§08</a>)</td></tr>
+              <tr><th scope="row">NCCL times out moving queue pairs from <code>INIT</code> to <code>RTR</code></th><td>NIC merging turned off on the ring</td><td>Unset <code>NCCL_IB_MERGE_NICS</code> and keep subnet-aware routing on</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section class="chapter" id="sources" aria-labelledby="sources-title">
+        <div class="section-heading"><span class="section-number" aria-hidden="true">—</span><div class="heading-copy"><h2 id="sources-title">References</h2><button class="copy-anchor" data-anchor="sources" type="button" aria-label="Copy link to References" hidden>Copy link</button></div></div>
+        <p class="chapter-intro">Public documentation, community threads, and hardware pages behind this runbook. Each entry links back to the sections it informs.</p>
+        <div class="source-controls" hidden>
+          <div class="filter-list" role="group" aria-label="Filter sources by category">
+            <button type="button" data-filter="all" aria-pressed="true">All</button>
+            <button type="button" data-filter="official" aria-pressed="false">NVIDIA docs</button>
+            <button type="button" data-filter="forum" aria-pressed="false">Forum threads</button>
+            <button type="button" data-filter="hardware" aria-pressed="false">Hardware</button>
+          </div>
+          <label class="search-label" for="source-search"><span>Search sources</span><span class="search-hint" aria-hidden="true"><kbd>/</kbd> to focus</span></label>
+          <input id="source-search" type="search" placeholder="Search titles, topics, or section numbers" autocomplete="off" aria-keyshortcuts="/">
+        </div>
+        <p id="source-count" class="source-count" role="status" hidden></p>
+        <p id="source-empty" class="callout" hidden>No sources match. Try a shorter search or choose All.</p>
+        <div class="source-directory">
+          <article class="source-card" id="ref-user-guide" data-category="official"><div class="source-tags"><span>NVIDIA docs</span><a href="#s01" aria-label="Section 01">01</a></div><h3><a href="https://docs.nvidia.com/dgx/dgx-spark/index.html">DGX Spark User Guide</a></h3><p>NVIDIA. First boot, system setup, and DGX OS basics.</p></article>
+          <article class="source-card" id="ref-hardware" data-category="official"><div class="source-tags"><span>NVIDIA docs</span><a href="#s01" aria-label="Section 01">01</a><a href="#s03" aria-label="Section 03">03</a></div><h3><a href="https://docs.nvidia.com/dgx/dgx-spark/hardware.html">DGX Spark Hardware Overview</a></h3><p>NVIDIA. GB10 platform, ports, power supply, and ConnectX-7 networking.</p></article>
+          <article class="source-card" id="ref-known-issues" data-category="official"><div class="source-tags"><span>NVIDIA docs</span><a href="#s02" aria-label="Section 02">02</a><a href="#s04" aria-label="Section 04">04</a></div><h3><a href="https://docs.nvidia.com/dgx/dgx-spark/known-issues.html">DGX Spark Known Issues</a></h3><p>NVIDIA. Current software and firmware issues with workarounds.</p></article>
+          <article class="source-card" id="ref-release-notes" data-category="official"><div class="source-tags"><span>NVIDIA docs</span><a href="#s02" aria-label="Section 02">02</a><a href="#s04" aria-label="Section 04">04</a></div><h3><a href="https://docs.nvidia.com/dgx/dgx-spark/release-notes.html">DGX Spark Release Notes</a></h3><p>NVIDIA. DGX OS, kernel, and driver release history.</p></article>
+          <article class="source-card" id="ref-clustering" data-category="official"><div class="source-tags"><span>NVIDIA docs</span><a href="#s08" aria-label="Section 08">08</a></div><h3><a href="https://docs.nvidia.com/dgx/dgx-spark/spark-clustering.html">DGX Spark Clustering</a></h3><p>NVIDIA. QSFP cabling and the ConnectX-7 network between Spark systems.</p></article>
+          <article class="source-card" id="ref-switch-playbook" data-category="official"><div class="source-tags"><span>NVIDIA docs</span><a href="#s08" aria-label="Section 08">08</a></div><h3><a href="https://build.nvidia.com/spark/multi-sparks-through-switch">Connect Multiple Sparks Through a Switch</a></h3><p>NVIDIA playbook. Switched multi-node setup for DGX Spark.</p></article>
+          <article class="source-card" id="ref-forum-387397" data-category="forum"><div class="source-tags"><span>Forum</span><a href="#s02" aria-label="Section 02">02</a><a href="#s04" aria-label="Section 04">04</a></div><h3><a href="https://forums.developer.nvidia.com/t/387397">DGX Spark Repeatedly Rebooting After Most Recent Update</a></h3><p>NVIDIA Developer Forum thread 387397. Reports behind the kernel 1024 trap.</p></article>
+          <article class="source-card" id="ref-forum-384436" data-category="forum"><div class="source-tags"><span>Forum</span><a href="#s08" aria-label="Section 08">08</a></div><h3><a href="https://forums.developer.nvidia.com/t/384436">AER Storm on GX10</a></h3><p>NVIDIA Developer Forum thread 384436. PCIe AER errors on GB10 systems.</p></article>
+          <article class="source-card" id="ref-forum-361294" data-category="forum"><div class="source-tags"><span>Forum</span><a href="#s07" aria-label="Section 07">07</a><a href="#s09" aria-label="Section 09">09</a></div><h3><a href="https://forums.developer.nvidia.com/t/361294">DGX Spark Performance Degradation: GPU Power Draw Issue</a></h3><p>NVIDIA Developer Forum thread 361294. Low-power GPU state that persists until AC is removed.</p></article>
+          <article class="source-card" id="ref-forum-359969" data-category="forum"><div class="source-tags"><span>Forum</span><a href="#s09" aria-label="Section 09">09</a></div><h3><a href="https://forums.developer.nvidia.com/t/359969">Driver 590.48.01 Regression: UMA Memory Not Released After CUDA Process Exit</a></h3><p>NVIDIA Developer Forum thread 359969. Why the baseline stays on the 580 driver branch.</p></article>
+          <article class="source-card" id="ref-forum-364093" data-category="forum"><div class="source-tags"><span>Forum</span><a href="#s08" aria-label="Section 08">08</a></div><h3><a href="https://forums.developer.nvidia.com/t/364093">GB10 QSFP56 Port Speed With a MikroTik CRS804-DDQ</a></h3><p>NVIDIA Developer Forum thread 364093. Link speed when connecting several GB10 systems to a MikroTik switch.</p></article>
+          <article class="source-card" id="ref-acer-gn100" data-category="hardware"><div class="source-tags"><span>Hardware</span><a href="#s01" aria-label="Section 01">01</a><a href="#s03" aria-label="Section 03">03</a></div><h3><a href="https://news.acer.com/acer-unveils-the-veriton-gn100-ai-mini-workstation-built-on-the-nvidia-gb10-superchip">Acer Unveils the Veriton GN100 AI Mini Workstation</a></h3><p>Acer. Announcement of the GB10-based OEM unit this runbook was tested on.</p></article>
+          <article class="source-card" id="ref-cx7-datasheet" data-category="hardware"><div class="source-tags"><span>Hardware</span><a href="#s08" aria-label="Section 08">08</a></div><h3><a href="https://www.nvidia.com/content/dam/en-zz/Solutions/networking/ethernet-adapters/connectx-7-datasheet-Final.pdf">ConnectX-7 Datasheet</a></h3><p>NVIDIA. ConnectX-7 adapter capabilities, including RoCE and congestion control.</p></article>
+        </div>
+      </section>
+    </main>
+  </div>
+  <footer class="site-footer"><div class="container"><span>DGX Spark Setup <span aria-hidden="true">·</span> Dec 2026 <span aria-hidden="true">·</span> <a href="https://github.com/hyungtae/spark-setup">GitHub repository</a></span><a href="#top">Back to top <span aria-hidden="true">↑</span></a></div></footer>
+  <p id="copy-status" class="visually-hidden" role="status" aria-live="polite"></p>
+</body>
+</html>
